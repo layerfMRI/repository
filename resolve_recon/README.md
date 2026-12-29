@@ -32,8 +32,14 @@ Requires Python 3 with `numpy`, `scipy`, `pandas`, `nibabel` and `matplotlib`.
 
 The other scripts are the development history: loop structure, navigator diagnostics and comparison of correction methods. They are written for specific scans and expect the data in `resolve_recon/raw/`. The scripts in `legacy_MID40/` still use the nominal k-space grid from the header, which was wrong for later scans.
 
-## Limits
+## Which protocols work
 
-- Requires GRAPPA 3 along phase encoding, 144 samples per readout, a sinusoidal readout, and b0 volumes in the series.
-- `analysis_11` has been tested on one protocol only (1 mm, 7 segments with 5 acquired, 63 channels, phantom).
-- The k-space grid is measured in every scan. The absolute left-right image scale has not been checked against scanner images.
+Read from the raw data, free to change: b-values, diffusion directions, number of slices, repetitions, readout segments, matrix, FOV, TR, TE and coils.
+
+- **Tested on real scans:** 1 mm, 7 segments, 15 slices, 40 volumes, 63 channels (phantom); 1.6 x 2.1 mm, 5 segments, 23 and 33 slices, b0 + 3 directions, 32 channels (in vivo).
+- **Tested by removing or relabelling data of a real scan:** 1 and 4 slices, 1 to 5 volumes, no b0, 6 b-values. Timing only: 6 directions.
+- **Not tested:** 3 segments, readout partial Fourier off, several concatenations, sagittal or coronal slices.
+- **Not supported:** GRAPPA factors other than 3, SMS, readout gradients with a flat top.
+- Without a b0, the lowest b-value is the reference for the coil combination and the phase.
+- All volumes of a slice are held in memory. Use fewer workers for long series with many channels.
+- The absolute left-right image scale has not been checked against scanner images.

@@ -10,7 +10,7 @@ from the average of all b0 volumes.
 Steps
   0. calibrate(): gradient delay = value at which the odd/even phase slope of the unblipped phase
      correction echoes vanishes; k-space width of the ADC from the shift between neighbouring segments
-     that maximises their agreement in b0 (nominal segment step known: (NB - 36) / (nseg - 1) px).
+     that maximises their agreement at the lowest b-value (nominal step: (NB - W) / (nseg - 1) px, W = samples / 4).
   1. prewhitening, regridding of the sinusoidal ramp sampling onto the global kx grid (0.5 px), odd/even phase.
   2. GRAPPA along PE for every segment and navigator (kernel from the separate EPI reference scan).
   3. Porter: segment zero filled 2x along kx, multiplied in image space by the unit-magnitude navigator
@@ -43,12 +43,17 @@ import pandas as pd  # noqa: E402
 from scipy.interpolate import CubicSpline  # noqa: E402
 from scipy.optimize import brentq  # noqa: E402
 
-W = 36                                                # width of a segment grid (px)
-NSD = 2 * W                                           # samples at 2x readout oversampling
-PAD = NSD // 2
 EDGE = 3                                              # unreliable samples at each segment edge
-XH = np.arange(4 * W) - 2 * W                         # hybrid-space index at 4x oversampling
+W = NSD = PAD = None                                  # segment grid, see set_width()
 P, G = {}, {}                                         # protocol, worker state
+
+
+def set_width(ns):
+    """segment grid from the samples per readout (4x oversampled): width W (px), 2x OS samples, padding."""
+    global W, NSD, PAD
+    assert ns % 8 == 0, f"{ns} samples per readout not supported"
+    W, NSD, PAD = ns // 4, ns // 2, ns // 4
+    R.NS, R.XH = ns, np.arange(ns) - ns / 2
 
 
 # ---------------------------------------------------------------- protocol
@@ -71,7 +76,9 @@ def protocol(mdh_dir):
              nrm=[yap(f"sSliceArray.asSlice[0].sNormal.d{x}") for x in ("Sag", "Cor", "Tra")])
     assert ice("alRegridFlattopTime") == 0, "only purely sinusoidal lobes implemented"
     p["NPE"] = int(round(p["NB"] * p["fov_pe"] / p["fov_ro"] * yap("sKSpace.dPhaseResolution", 1.0) / 2) * 2)
-    p["step"] = (p["NB"] - W) / (p["nseg"] - 1)       # px between segment centres
+    accel = int(yap("sPat.lAccelFactPE", 1))
+    if accel != 3:
+        sys.exit(f"ERROR: GRAPPA factor {accel} is not implemented (only 3)")
     p["central"] = p["nseg"] // 2
     return p
 
@@ -113,14 +120,28 @@ def read(f, rows, white, mats):
 
 
 def pc_fit(f, d, white, mats, eco):
-    """odd/even phase of the phase-correction echoes pooled over coherent slices."""
+    """odd/even phase of the phase-correction echoes pooled over coherent slices; None if they are only noise."""
     keep = []
     for s in sorted(d[d.kind == "PC"].Sli.unique()):
         x = d[(d.Sli == s) & (d.kind == "PC") & (d.Eco == eco)].sort_values("Seg")
         c = R.pc_corr(read(f, x, white, mats), x.reflect.values)
         if abs((c * np.exp(-1j * R.fit_pc(c)[0])).sum()) / abs(c).sum() >= 0.7:
             keep.append(c)
-    return R.fit_pc(sum(keep)) + (len(keep),)
+    return R.fit_pc(sum(keep)) + (len(keep),) if len(keep) >= min(3, d.Sli[d.kind == "PC"].nunique()) else None
+
+
+def pc_phases(f, d, white, mats):
+    """odd/even phase for imaging and navigator echoes. In some scans the navigator echoes of the
+    phase-correction scan contain only noise: the imaging estimate (same readout gradient) is used then."""
+    img, nav = [pc_fit(f, d, white, mats, e) for e in (0, 1)]
+    if img is None:
+        sys.exit("ERROR: no usable phase-correction echoes")
+    return [img[0], (nav or img)[0]]
+
+
+def reference_b(shots):
+    """lowest b-value of the series: reference for the k-space grid, coil weights and smooth phase."""
+    return shots.b.min()
 
 
 # ---------------------------------------------------------------- helpers
@@ -176,20 +197,28 @@ def calibrate(dat, d, shots, white, n_slices=3, n_vol=3):
     with open(dat, "rb") as f:
         def slope(dl, eco):
             u = 1 + (np.arange(P["ns"]) + 0.5 - P["ns"] / 2) * U0 / P["ns"]
-            return pc_fit(f, d, white, regrid(P["ns"], dl, u), eco)[2]
+            fit = pc_fit(f, d, white, regrid(P["ns"], dl, u), eco)
+            if fit is None:
+                raise ValueError("incoherent phase-correction echoes")
+            return fit[2]
 
         U0 = float(np.ptp(u_meas(P["ns"], 0.0)[0])) * P["ns"] / (P["ns"] - 1) # ~ADC range in u
-        dl = [brentq(slope, -15, 15, args=(e,), xtol=0.02) for e in (0, 1)]
-        delay = dl[0]
+        delay = brentq(slope, -15, 15, args=(0,), xtol=0.02)
+        try:
+            delay_nav = brentq(slope, -15, 15, args=(1,), xtol=0.02)     # only a consistency check
+        except ValueError:
+            delay_nav = None
+            print("navigator echoes of the phase-correction scan are too noisy: using the imaging echoes")
         # segment spacing on a provisional grid
         u = 1 + (np.arange(4 * W) + 0.5 - 2 * W) * U0 / (4 * W)
         mats = regrid(P["ns"], delay, u)
-        ph = [pc_fit(f, d, white, mats, e)[0] for e in (0, 1)]
+        ph = pc_phases(f, d, white, mats)
         sl = sorted(d[d.kind == "IMG"].Sli.unique())
         sl = [sl[int(i)] for i in np.linspace(0.2, 0.8, n_slices) * (len(sl) - 1)]
         phs = [int(p) for p in sorted(shots.Phs.unique())]
-        b0 = sorted(shots[shots.b == 0].Rep.unique())[:n_vol]
-        S = np.arange(46, 57, 0.1)
+        b0 = sorted(shots[shots.b == reference_b(shots)].Rep.unique())[:n_vol]
+        nominal = P["step"] * 2                       # search -14 % .. +6 % around the nominal spacing
+        S = np.arange(round(0.86 * nominal), min(1.06 * nominal, NSD - 4 * EDGE - 2), 0.1)
         num = {p: np.zeros(len(S)) for p in phs[:-1]}
         ea, eb = {p: np.zeros(len(S)) for p in num}, {p: np.zeros(len(S)) for p in num}
         energy = {p: 0.0 for p in phs}
@@ -219,12 +248,15 @@ def calibrate(dat, d, shots, white, n_slices=3, n_vol=3):
     total = sum(num.values()) / np.sqrt(sum(ea.values()) * sum(eb.values()))
     shift = float(S[total.argmax()])
     adc_px = P["step"] / shift * NSD                  # k-space covered by the ADC (px)
-    g = dict(delay_us=delay, delay_nav_us=dl[1], shift_samples=shift, shift_per_interface=best,
+    g = dict(delay_us=delay, delay_nav_us=delay_nav, shift_samples=shift, shift_per_interface=best,
              adc_px=adc_px, px_per_u=adc_px / U0, lobe_px=2 * adc_px / U0,
              segment_energy={int(p): e / max(energy.values()) for p, e in energy.items()},
              agreement_at_best=float(total.max()))
     print("k-space grid:", json.dumps(g, indent=1), flush=True)
-    assert max(energy, key=energy.get) == P["central"], "central segment is not the strongest one"
+    if max(energy, key=energy.get) != P["central"]:
+        sys.exit("ERROR: the central segment is not the strongest one, segment order not understood")
+    if total.argmax() in (0, len(S) - 1) or total.max() < 0.5:
+        sys.exit("ERROR: neighbouring segments do not match, k-space grid could not be measured")
     return g
 
 
@@ -235,7 +267,7 @@ def init(dat, mdh_dir, grid, method, ncc, nrep):
     white = whitening(dat, d)
     mats = {p: regrid(P["ns"], grid["delay_us"], grid_u(p, grid["px_per_u"])[1]) for p in sorted(shots.Phs.unique())}
     with open(dat, "rb") as f:
-        ph = [pc_fit(f, d, white, mats[P["central"]], e)[0] for e in (0, 1)]
+        ph = pc_phases(f, d, white, mats[P["central"]])
     if nrep:
         shots = shots[shots.Rep < nrep]
     G.update(dat=dat, d=d, shots=shots, white=white, mats=mats, ph=ph, method=method, ncc=ncc,
@@ -246,8 +278,9 @@ def setup(d, mdh_dir):
     P.update(protocol(mdh_dir))
     a = d[d.kind == "IMG"].iloc[0]
     P.update(ns=int(a.samples), nch=int(a.channels))
-    R.NCH, R.NS = P["nch"], 4 * W
-    assert P["ns"] == 4 * W
+    R.NCH = P["nch"]
+    set_width(P["ns"])
+    P["step"] = (P["NB"] - W) / (P["nseg"] - 1)       # px between segment centres
 
 
 def whitening(dat, d):
@@ -322,7 +355,7 @@ def work(sli):
             same = all(segs["best"][p] is segs["first"][p] for p in phs)
             coil["first"][r] = coil["best"][r] if same else images(*join(segs["first"]))
     # coil combination from the complex b0 mean
-    b0 = sorted(sh[sh.b == 0].Rep.unique())
+    b0 = sorted(sh[sh.b == reference_b(sh)].Rep.unique())
     ref0 = coil["best"][b0[0]]["zf"]
     mean = np.zeros_like(ref0)
     for r in b0:
@@ -399,7 +432,7 @@ def main():
         out = list(ex.map(work, slices))
     aff, order = affine(a.dat, d, slices)
     vt = shots.sort_values("t_s").groupby("Rep").t_s.first()
-    tr = float(np.median(np.diff(vt)))
+    tr = float(np.median(np.diff(vt))) if len(vt) > 1 else 0.0
     for key in out[0][1]:
         c = np.stack([out[i][1][key] for i in order], -1).transpose(2, 1, 3, 0)     # (RO, PE, z, vol)
         for nm, x in (("mag", np.abs(c)), ("phase", np.angle(c))):
