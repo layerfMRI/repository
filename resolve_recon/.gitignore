@@ -1,0 +1,9 @@
+# data and results stay out of git
+raw/
+derivatives/
+logs/
+__pycache__/
+*.dat
+*.nii
+*.nii.gz
+*.npz
